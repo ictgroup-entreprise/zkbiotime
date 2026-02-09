@@ -1,0 +1,413 @@
+\documentclass[12pt,a4paper]{article}
+\usepackage[utf8]{inputenc}
+\usepackage[T1]{fontenc}
+\usepackage[french]{babel}
+\usepackage{geometry}
+\usepackage{graphicx}
+\usepackage{listings}
+\usepackage{xcolor}
+\usepackage{hyperref}
+\usepackage{booktabs}
+\usepackage{longtable}
+\usepackage{fancyhdr}
+\usepackage{tikz}
+\usepackage{enumitem}
+
+\geometry{margin=2.5cm}
+
+\definecolor{codegreen}{rgb}{0,0.6,0}
+\definecolor{codegray}{rgb}{0.5,0.5,0.5}
+\definecolor{codepurple}{rgb}{0.58,0,0.82}
+\definecolor{backcolour}{rgb}{0.95,0.95,0.92}
+
+\lstdefinestyle{mystyle}{
+    backgroundcolor=\color{backcolour},
+    commentstyle=\color{codegreen},
+    keywordstyle=\color{blue},
+    numberstyle=\tiny\color{codegray},
+    stringstyle=\color{codepurple},
+    basicstyle=\ttfamily\footnotesize,
+    breaklines=true,
+    numbers=left,
+    numbersep=5pt,
+    frame=single,
+    tabsize=4
+}
+\lstset{style=mystyle}
+
+\pagestyle{fancy}
+\fancyhead[L]{\textbf{ZKBioTime Sync}}
+\fancyhead[R]{ICT Group}
+\fancyfoot[C]{\thepage}
+
+\title{
+    \vspace{-1cm}
+    \textbf{Documentation Technique}\\[0.5cm]
+    \Large Synchronisation ZKBioTime vers Base de Données Distante\\[0.3cm]
+    \normalsize Gestion des Pointages Personnel \& Étudiants
+}
+\author{ICT Group Entreprise}
+\date{Février 2026}
+
+\begin{document}
+
+\maketitle
+\tableofcontents
+\newpage
+
+% ══════════════════════════════════════════════════════════════════════
+\section{Introduction}
+% ══════════════════════════════════════════════════════════════════════
+
+Ce document décrit le système de synchronisation automatisée entre le serveur local \textbf{ZKBioTime} (gestion des pointeuses biométriques) et la base de données distante \textbf{db\_rdc\_enf} hébergée sur un VPS.
+
+Le système couvre deux modules distincts :
+\begin{enumerate}
+    \item \textbf{Module Personnel} : Synchronisation des horaires et des pointages du personnel.
+    \item \textbf{Module Étudiants} : Synchronisation des présences étudiantes liées aux créneaux horaires programmés.
+\end{enumerate}
+
+\subsection{Architecture Générale}
+
+\begin{center}
+\begin{tikzpicture}[
+    box/.style={draw, rounded corners, minimum width=3.5cm, minimum height=1cm, align=center, fill=blue!10},
+    db/.style={draw, cylinder, shape border rotate=90, minimum width=2.5cm, minimum height=1.2cm, align=center, fill=green!10},
+    arrow/.style={->, thick, >=stealth}
+]
+    \node[db] (zkdb) at (0,0) {db\_zkbiotime\\(Local)};
+    \node[box] (script) at (5,0) {Scripts Python\\(Synchronisation)};
+    \node[db] (rdb) at (10,0) {db\_rdc\_enf\\(Distant)};
+    \node[box] (plesk) at (5,-2) {Plesk\\(Chaque minute)};
+    
+    \draw[arrow] (zkdb) -- node[above]{\small Lecture} (script);
+    \draw[arrow] (script) -- node[above]{\small Écriture} (rdb);
+    \draw[arrow] (plesk) -- node[right]{\small Déclenche} (script);
+\end{tikzpicture}
+\end{center}
+
+% ══════════════════════════════════════════════════════════════════════
+\section{Configuration des Connexions}
+% ══════════════════════════════════════════════════════════════════════
+
+\subsection{Base de Données Locale (ZKBioTime)}
+
+\begin{table}[h]
+\centering
+\begin{tabular}{ll}
+\toprule
+\textbf{Paramètre} & \textbf{Valeur} \\
+\midrule
+Hôte & 127.0.0.1 \\
+Port & 3306 \\
+Utilisateur & link2ictgroup \\
+Base de données & db\_zkbiotime \\
+\bottomrule
+\end{tabular}
+\caption{Configuration locale}
+\end{table}
+
+\subsection{Base de Données Distante}
+
+\begin{table}[h]
+\centering
+\begin{tabular}{ll}
+\toprule
+\textbf{Paramètre} & \textbf{Valeur} \\
+\midrule
+Hôte & 217.154.9.31 \\
+Utilisateur & link2ictgroup \\
+Base de données & db\_rdc\_enf \\
+\bottomrule
+\end{tabular}
+\caption{Configuration distante}
+\end{table}
+
+% ══════════════════════════════════════════════════════════════════════
+\section{Distinction Personnel / Étudiants}
+% ══════════════════════════════════════════════════════════════════════
+
+Dans ZKBioTime, tous les utilisateurs sont enregistrés comme \texttt{personnel\_employee}. La distinction se fait par le format de l'identifiant (\texttt{emp\_code}) :
+
+\begin{table}[h]
+\centering
+\begin{tabular}{lll}
+\toprule
+\textbf{Type} & \textbf{Format} & \textbf{Exemple} \\
+\midrule
+Personnel & \texttt{ENF-XXXXX} (1 tiret) & ENF-00028 \\
+Étudiant & \texttt{ENF-AA-XXXXX} (2 tirets) & ENF-24-00028 \\
+\bottomrule
+\end{tabular}
+\caption{Distinction par format d'identifiant}
+\end{table}
+
+L'expression régulière utilisée pour détecter un étudiant : \texttt{\^{}ENF-\textbackslash d\{2\}-\textbackslash d+\$}
+
+% ══════════════════════════════════════════════════════════════════════
+\section{Module Personnel}
+% ══════════════════════════════════════════════════════════════════════
+
+\subsection{Script : \texttt{sync\_schedule\_remote.py}}
+
+Ce script effectue deux opérations séquentielles :
+
+\subsubsection{Partie A : Synchronisation des Horaires}
+
+\textbf{Tables impliquées :}
+\begin{itemize}
+    \item \textbf{Source (locale)} : \texttt{att\_attschedule}, \texttt{att\_shiftdetail}
+    \item \textbf{Destination} : \texttt{personnel\_pointage\_coupon}
+\end{itemize}
+
+\textbf{Logique :}
+\begin{enumerate}
+    \item Récupérer les règles de planification depuis ZKBioTime.
+    \item Agréger les créneaux uniques : combinaisons \texttt{(date, heureD, heureF)}.
+    \item Formater les heures au format \texttt{xhy} (ex: \texttt{8h00}, \texttt{17h30}).
+    \item Générer un code coupon aléatoire (format \texttt{1-XXXXXXXX}).
+    \item Insérer les nouveaux créneaux (éviter les doublons).
+    \item \textbf{Suppression sécurisée} : Avant de supprimer un créneau obsolète, vérifier s'il est référencé dans \texttt{personnel\_pointage}. Si oui, le conserver.
+\end{enumerate}
+
+\subsubsection{Partie B : Synchronisation des Pointages Personnel}
+
+\textbf{Tables impliquées :}
+\begin{itemize}
+    \item \textbf{Source (locale)} : \texttt{iclock\_transaction}, \texttt{personnel\_employee}
+    \item \textbf{Destination} : \texttt{personnel\_pointage}
+\end{itemize}
+
+\textbf{Logique :}
+\begin{enumerate}
+    \item Récupérer les pointages des 30 derniers jours depuis ZKBioTime.
+    \item Mapper l'identifiant ZK (\texttt{emp\_code}) vers \texttt{id\_personnel} via la table \texttt{personnel} (champ \texttt{matricule}).
+    \item Déterminer le \texttt{type\_pointage} par \textbf{alternance automatique} :
+    \begin{itemize}
+        \item Compter les pointages existants pour cet utilisateur ce jour-là.
+        \item $type = (count \mod 2) + 1$ : 1 (Entrée), 2 (Sortie), 1, 2\ldots
+    \end{itemize}
+    \item Lier le pointage au bon coupon (\texttt{id\_coupon}) :
+    \begin{itemize}
+        \item \textbf{Standard} : Le temps du pointage tombe dans $[\text{heureD}, \text{heureF}]$.
+        \item \textbf{Arrivée anticipée} : Lier au premier coupon de la journée.
+        \item \textbf{Sortie tardive} : Lier au dernier coupon de la journée.
+    \end{itemize}
+    \item Insérer dans \texttt{personnel\_pointage} (avec vérification de doublons sur \texttt{(id\_personnel, date\_pointage)}).
+\end{enumerate}
+
+\subsection{Schéma de la table \texttt{personnel\_pointage\_coupon}}
+
+\begin{table}[h]
+\centering
+\begin{tabular}{lll}
+\toprule
+\textbf{Colonne} & \textbf{Type} & \textbf{Description} \\
+\midrule
+id\_coupon & INT AUTO\_INCREMENT & Clé primaire \\
+coupon & VARCHAR(255) & Code unique (ex: 1-28593012) \\
+heureD & VARCHAR(10) & Heure début (ex: 8h00) \\
+heureF & VARCHAR(10) & Heure fin (ex: 17h30) \\
+date\_coupon & DATE & Date du créneau \\
+date\_creation\_coupon & DATETIME & Horodatage de création \\
+\bottomrule
+\end{tabular}
+\caption{Structure de \texttt{personnel\_pointage\_coupon}}
+\end{table}
+
+\subsection{Schéma de la table \texttt{personnel\_pointage}}
+
+\begin{table}[h]
+\centering
+\begin{tabular}{lll}
+\toprule
+\textbf{Colonne} & \textbf{Type} & \textbf{Description} \\
+\midrule
+id\_pointage & INT AUTO\_INCREMENT & Clé primaire \\
+id\_personnel & INT & FK vers personnel \\
+id\_coupon & INT & FK vers coupon \\
+date\_pointage & DATETIME & Horodatage du pointage \\
+type\_pointage & TINYINT & 1=Entrée, 2=Sortie \\
+usedPhone & VARCHAR(255) & ID du terminal \\
+latitude & DOUBLE & Coordonnées GPS \\
+longitude & DOUBLE & Coordonnées GPS \\
+\bottomrule
+\end{tabular}
+\caption{Structure de \texttt{personnel\_pointage}}
+\end{table}
+
+% ══════════════════════════════════════════════════════════════════════
+\section{Module Étudiants}
+% ══════════════════════════════════════════════════════════════════════
+
+\subsection{Script : \texttt{sync\_student\_attendance.py}}
+
+\subsubsection{Flux de Données}
+
+Le flux complet du traitement est le suivant :
+
+\begin{enumerate}
+    \item \textbf{Récupération des créneaux du jour} depuis la table \texttt{horaire} (WHERE \texttt{date = aujourd'hui}).
+    \item \textbf{Pour chaque créneau}, résoudre les caractéristiques de la classe :
+    \begin{itemize}
+        \item \texttt{id\_campus}, \texttt{id\_faculte}, \texttt{id\_departement}, \texttt{id\_filiere}, \texttt{id\_classe}, \texttt{jourSoir}, \texttt{groupe}
+    \end{itemize}
+    \item \textbf{Trouver les étudiants inscrits} dans \texttt{etudiant\_inscription} correspondant à cette classe (WHERE \texttt{id\_annee = 5}).
+    \item \textbf{Récupérer l'enseignant} depuis \texttt{attribution\_cours} (matching \texttt{id\_cours} + clés de classe).
+    \item \textbf{Pour chaque étudiant inscrit} :
+    \begin{itemize}
+        \item Récupérer son \texttt{matricule} depuis la table \texttt{etudiant}.
+        \item Chercher ses pointages ZK entre \texttt{debut} et \texttt{fin}.
+        \item Si un pointage est trouvé $\Rightarrow$ Insérer dans \texttt{horaire\_presence}.
+    \end{itemize}
+    \item \textbf{Après la fin du créneau} (heure actuelle $>$ \texttt{fin}) $\Rightarrow$ Insérer dans \texttt{prestation}.
+\end{enumerate}
+
+\subsubsection{Table \texttt{horaire} (Programmation)}
+
+\begin{table}[h]
+\centering
+\begin{tabular}{lll}
+\toprule
+\textbf{Colonne} & \textbf{Type} & \textbf{Rôle} \\
+\midrule
+id\_horaire & INT & Clé primaire \\
+id\_cours & INT & FK vers le cours \\
+date & VARCHAR(20) & Date (format DD-MM-YYYY) \\
+debut & VARCHAR(10) & Heure début (ex: 8h00) \\
+fin & VARCHAR(10) & Heure fin (ex: 12h00) \\
+id\_campus/faculte/dept/filiere/classe & INT & Clés de la classe \\
+jourSoir & VARCHAR(10) & Jour/Soir \\
+groupe & VARCHAR(3) & Groupe (A, B, etc.) \\
+\bottomrule
+\end{tabular}
+\caption{Structure de \texttt{horaire}}
+\end{table}
+
+\subsubsection{Table \texttt{horaire\_presence} (Présences)}
+
+\begin{table}[h]
+\centering
+\begin{tabular}{lll}
+\toprule
+\textbf{Colonne} & \textbf{Type} & \textbf{Valeur insérée} \\
+\midrule
+id\_presence & INT AI & Auto \\
+validation & TINYINT & 1 \\
+id\_horaire & INT & FK vers horaire \\
+id\_etudiant & INT & FK vers etudiant \\
+absent & TINYINT & 0 \\
+motif\_valable & TINYINT & 0 \\
+latitude & DOUBLE & 0 (terminal sans GPS) \\
+longitude & DOUBLE & 0 (terminal sans GPS) \\
+usedPhone & VARCHAR(255) & Numéro de série du terminal \\
+isSelfPlaced & TINYINT & 1 \\
+\bottomrule
+\end{tabular}
+\caption{Structure et valeurs de \texttt{horaire\_presence}}
+\end{table}
+
+\subsubsection{Table \texttt{prestation} (Créneaux Prestés)}
+
+Un seul enregistrement par créneau terminé.
+
+\begin{table}[h]
+\centering
+\begin{tabular}{lll}
+\toprule
+\textbf{Colonne} & \textbf{Type} & \textbf{Valeur insérée} \\
+\midrule
+id\_prestation & INT AI & Auto \\
+validation & TINYINT & 1 \\
+heureD & VARCHAR(20) & Copie de \texttt{horaire.debut} \\
+heureF & VARCHAR(20) & Copie de \texttt{horaire.fin} \\
+id\_horaire & INT & FK vers horaire \\
+id\_etudiant & INT & Délégué (\texttt{isDelegue=1}) ou 0 \\
+id\_personnel & INT & Enseignant (via \texttt{attribution\_cours}) \\
+\bottomrule
+\end{tabular}
+\caption{Structure et valeurs de \texttt{prestation}}
+\end{table}
+
+\subsubsection{Table \texttt{attribution\_cours} (Enseignants)}
+
+\begin{table}[h]
+\centering
+\begin{tabular}{ll}
+\toprule
+\textbf{Colonne} & \textbf{Rôle} \\
+\midrule
+id\_cours & FK vers le cours \\
+id\_personnel & FK vers l'enseignant \\
+id\_classe, jourSoir, groupe & Clés de la classe \\
+id\_filiere, id\_departement, id\_faculte, id\_campus & Hiérarchie académique \\
+id\_annee & Année académique (5 = courante) \\
+\bottomrule
+\end{tabular}
+\caption{Clés de correspondance dans \texttt{attribution\_cours}}
+\end{table}
+
+% ══════════════════════════════════════════════════════════════════════
+\section{Automatisation}
+% ══════════════════════════════════════════════════════════════════════
+
+Les deux scripts sont enregistrés dans Plesk et s'exécutent \textbf{toutes les minutes}.
+
+\begin{table}[h]
+\centering
+\begin{tabular}{llll}
+\toprule
+\textbf{Tâche Plesk} & \textbf{ID} & \textbf{Script} & \textbf{Fréquence} \\
+\midrule
+ZKBioTime Sync to Remote DB & 41 & sync\_schedule\_remote.py & * * * * * \\
+ZKBioTime Student Attendance Sync & 47 & sync\_student\_attendance.py & * * * * * \\
+\bottomrule
+\end{tabular}
+\caption{Tâches planifiées Plesk}
+\end{table}
+
+\textbf{Emplacement des scripts} : \texttt{C:\textbackslash BioTimeSync\textbackslash}
+
+\textbf{Abonnement Plesk} : \texttt{smaprdc.pro}
+
+% ══════════════════════════════════════════════════════════════════════
+\section{Sécurité et Intégrité des Données}
+% ══════════════════════════════════════════════════════════════════════
+
+\begin{itemize}
+    \item \textbf{Anti-doublons} : Chaque insertion vérifie l'existence préalable de l'enregistrement.
+    \item \textbf{Suppression sécurisée (Personnel)} : Un coupon n'est supprimé que s'il n'a aucune référence dans \texttt{personnel\_pointage}.
+    \item \textbf{Idempotence} : L'exécution répétée du script ne produit aucun doublon ni effet de bord.
+    \item \textbf{Gestion des erreurs} : Les exceptions sont capturées sans arrêter le traitement global.
+\end{itemize}
+
+% ══════════════════════════════════════════════════════════════════════
+\section{Scripts Utilitaires}
+% ══════════════════════════════════════════════════════════════════════
+
+\begin{table}[h]
+\centering
+\begin{tabular}{ll}
+\toprule
+\textbf{Script} & \textbf{Description} \\
+\midrule
+\texttt{reset\_schema.py} & Réinitialisation du schéma de \texttt{personnel\_pointage\_coupon} \\
+\texttt{fix\_pointage\_types.py} & Correction des types de pointage (alternance 1/2) \\
+\texttt{check\_remote\_struct.py} & Vérification de la structure des tables distantes \\
+\texttt{explore\_db.py} & Exploration du schéma ZKBioTime \\
+\texttt{verify\_remote.py} & Vérification des données insérées à distance \\
+\bottomrule
+\end{tabular}
+\caption{Scripts utilitaires}
+\end{table}
+
+% ══════════════════════════════════════════════════════════════════════
+\section{Dépendances}
+% ══════════════════════════════════════════════════════════════════════
+
+\begin{itemize}
+    \item \textbf{Python 3.x}
+    \item \textbf{mysql-connector-python} : \texttt{pip install mysql-connector-python}
+\end{itemize}
+
+\end{document}
